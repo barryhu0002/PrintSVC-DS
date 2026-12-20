@@ -5,8 +5,8 @@
 pywin32>=300,<307
 Pillow>=8.0.0,<10
 
-# mDNS discovery
-zeroconf>=0.30.0,<0.40
+# mDNS discovery: match the Python 3.8 x86 build verified with Android discovery.
+zeroconf==0.136.2
 
 # PDF support
 PyMuPDF>=1.18.0,<1.22

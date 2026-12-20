@@ -26,6 +26,8 @@ PHYSICALWIDTH = 110
 PHYSICALHEIGHT = 111
 PHYSICALOFFSETX = 112
 PHYSICALOFFSETY = 113
+HORZRES = 8
+VERTRES = 10
 LOGPIXELSX = 88
 LOGPIXELSY = 90
 DM_ORIENTATION = 0x00000001
@@ -49,24 +51,15 @@ def _is_landscape_request(orientation):
     return orientation in (IPP_ORIENT_LANDSCAPE, IPP_ORIENT_REVERSE_LANDSCAPE)
 
 
-def _rotate_for_orientation(image, orientation):
-    if orientation == IPP_ORIENT_LANDSCAPE:
-        return image.rotate(90, expand=True)
-    if orientation == IPP_ORIENT_REVERSE_LANDSCAPE:
-        return image.rotate(270, expand=True)
-    if orientation == IPP_ORIENT_REVERSE_PORTRAIT:
-        return image.rotate(180, expand=True)
-    return image
-
-
-def _orient_image_for_page(image, orientation, page_width=None, page_height=None):
-    if orientation == IPP_ORIENT_LANDSCAPE:
-        return image.rotate(90, expand=True), True
-    if orientation == IPP_ORIENT_REVERSE_LANDSCAPE:
-        return image.rotate(270, expand=True), True
-    if orientation == IPP_ORIENT_REVERSE_PORTRAIT:
-        return image.rotate(180, expand=True), True
-    return image, False
+def _orient_image_for_page(image, orientation, geometry, use_document_orientation=False):
+    page_width, page_height = geometry[:2]
+    rotation = 0
+    if _is_landscape_request(orientation) or use_document_orientation:
+        if image.width != image.height and (image.width > image.height) != (page_width > page_height):
+            rotation = 90
+    if orientation in (IPP_ORIENT_REVERSE_LANDSCAPE, IPP_ORIENT_REVERSE_PORTRAIT):
+        rotation += 180
+    return image.rotate(rotation, expand=True) if rotation else image
 
 
 def _get_margin_pixels(hdc, margins=None):
@@ -86,16 +79,28 @@ def _get_page_geometry(hdc):
     page_height = hdc.GetDeviceCaps(PHYSICALHEIGHT)
     offset_x = hdc.GetDeviceCaps(PHYSICALOFFSETX)
     offset_y = hdc.GetDeviceCaps(PHYSICALOFFSETY)
-    return page_width, page_height, offset_x, offset_y
+    return page_width, page_height, offset_x, offset_y, hdc.GetDeviceCaps(HORZRES), hdc.GetDeviceCaps(VERTRES)
 
 
-def _apply_print_options(devmode, orientation=IPP_ORIENT_PORTRAIT, copies=1, sides="one-sided"):
+def _reset_printer_dc(hdc, devmode):
+    if devmode is None:
+        return
+    import win32gui
+
+    try:
+        win32gui.ResetDC(hdc.GetHandleOutput(), devmode)
+    except Exception as exc:
+        logger.warning("Printer driver rejected job settings: %s", exc)
+
+
+def _apply_print_options(devmode, orientation=IPP_ORIENT_PORTRAIT, sides="one-sided"):
     if devmode is None:
         return None
 
     devmode.Fields |= DM_ORIENTATION | DM_COPIES
     devmode.Orientation = DMORIENT_LANDSCAPE if _is_landscape_request(orientation) else DMORIENT_PORTRAIT
-    devmode.Copies = copies
+    # GDI pages are repeated in software for each requested copy.
+    devmode.Copies = 1
 
     if sides == "two-sided-long-edge":
         devmode.Fields |= DM_DUPLEX
@@ -110,35 +115,48 @@ def _apply_print_options(devmode, orientation=IPP_ORIENT_PORTRAIT, copies=1, sid
     return devmode
 
 
-def _get_draw_rect(content_width, content_height, page_width, page_height, offset_x, offset_y, margins=None):
-    margins = margins or {}
-    left_margin = max(0, int(margins.get("left", 0)))
-    right_margin = max(0, int(margins.get("right", 0)))
-    top_margin = max(0, int(margins.get("top", 0)))
-    bottom_margin = max(0, int(margins.get("bottom", 0)))
+def _centered_print_range(page_size, offset, printable_size, leading_margin, trailing_margin):
+    requested_start = max(0, int(leading_margin))
+    requested_end = page_size - max(0, int(trailing_margin))
+    start = max(offset, requested_start)
+    end = min(offset + printable_size, requested_end)
+    if start >= end:
+        raise ValueError("Requested margins leave no printable area")
 
-    available_width = max(1, page_width - left_margin - right_margin)
-    available_height = max(1, page_height - top_margin - bottom_margin)
+    # Preserve the requested center when it is inside the hardware limits.
+    center_twice = requested_start + requested_end
+    if 2 * start < center_twice < 2 * end:
+        start, end = max(start, center_twice - end), min(end, center_twice - start)
+    return start - offset, end - offset
+
+
+def _get_draw_rect(content_width, content_height, geometry, margins=None):
+    margins = margins or {}
+    page_width, page_height, offset_x, offset_y, printable_width, printable_height = geometry
+    left, right = _centered_print_range(
+        page_width, offset_x, printable_width, margins.get("left", 0), margins.get("right", 0)
+    )
+    top, bottom = _centered_print_range(
+        page_height, offset_y, printable_height, margins.get("top", 0), margins.get("bottom", 0)
+    )
+    available_width = right - left
+    available_height = bottom - top
     scale = min(available_width / content_width, available_height / content_height)
-    draw_w = int(content_width * scale)
-    draw_h = int(content_height * scale)
-    draw_x = left_margin + (available_width - draw_w) // 2 - offset_x
-    draw_y = top_margin + (available_height - draw_h) // 2 - offset_y
+    draw_w = max(1, int(content_width * scale))
+    draw_h = max(1, int(content_height * scale))
+    draw_x = left + (available_width - draw_w) // 2
+    draw_y = top + (available_height - draw_h) // 2
     return draw_x, draw_y, draw_x + draw_w, draw_y + draw_h
 
 
-def _log_draw_geometry(doc_kind, content_width, content_height, page_width, page_height, offset_x, offset_y, draw_rect, orientation, margins=None):
-    logger.debug(
-        "%s geometry: content=%dx%d page=%dx%d physical_offset=(%d,%d) orientation=%d margins=%s draw_rect=%s",
+def _log_draw_geometry(doc_kind, image, geometry, draw_rect, orientation, margins):
+    logger.info(
+        "%s geometry: content=%s paper=%dx%d offset=(%d,%d) printable=%dx%d orientation=%d margins=%s draw_rect=%s",
         doc_kind,
-        content_width,
-        content_height,
-        page_width,
-        page_height,
-        offset_x,
-        offset_y,
+        image.size,
+        *geometry,
         orientation,
-        margins or {},
+        margins,
         draw_rect,
     )
 
@@ -239,30 +257,25 @@ def print_image(printer_name, image_bytes, page_size=None, orientation=IPP_ORIEN
         if devmode is None:
             devmode = win32print.GetPrinter(hprinter, 2)["pDevMode"]
 
-        devmode = _apply_print_options(devmode, orientation=orientation, copies=copies, sides=sides)
+        devmode = _apply_print_options(devmode, orientation=orientation, sides=sides)
 
         hdc = win32ui.CreateDC()
         try:
             hdc.CreatePrinterDC(printer_name)
-            try:
-                hdc.ResetDC(devmode)
-            except Exception:
-                pass
-            hdc.StartDoc(printer_name)
+            _reset_printer_dc(hdc, devmode)
+            geometry = _get_page_geometry(hdc)
 
             if image.mode != "RGB":
                 image = image.convert("RGB")
-            image, rotated = _orient_image_for_page(image, orientation)
-            if rotated:
-                logger.info("Applied orientation rotation for image: orientation=%d, size=%dx%d", orientation, image.width, image.height)
+            image = _orient_image_for_page(image, orientation, geometry)
             img_width, img_height = image.size
             dib = ImageWin.Dib(image)
 
-            page_width_px, page_height_px, offset_x_px, offset_y_px = _get_page_geometry(hdc)
             margin_pixels = _get_margin_pixels(hdc, margins)
-            draw_rect = _get_draw_rect(img_width, img_height, page_width_px, page_height_px, offset_x_px, offset_y_px, margins=margin_pixels)
-            _log_draw_geometry("Image", img_width, img_height, page_width_px, page_height_px, offset_x_px, offset_y_px, draw_rect, orientation, margin_pixels)
+            draw_rect = _get_draw_rect(img_width, img_height, geometry, margin_pixels)
+            _log_draw_geometry("Image", image, geometry, draw_rect, orientation, margin_pixels)
 
+            hdc.StartDoc(printer_name)
             for _ in range(copies):
                 hdc.StartPage()
                 dib.draw(hdc.GetHandleOutput(), draw_rect)
@@ -276,7 +289,8 @@ def print_image(printer_name, image_bytes, page_size=None, orientation=IPP_ORIEN
         win32print.ClosePrinter(hprinter)
 
 
-def print_pdf(printer_name, pdf_bytes, copies=1, sides="one-sided", orientation=IPP_ORIENT_PORTRAIT, margins=None):
+def print_pdf(printer_name, pdf_bytes, copies=1, sides="one-sided", orientation=IPP_ORIENT_PORTRAIT,
+              margins=None, use_document_orientation=False):
     """
     Print a PDF by rendering each page to an image and sending to GDI.
     Uses PyMuPDF (fitz) for PDF rendering.
@@ -297,15 +311,18 @@ def print_pdf(printer_name, pdf_bytes, copies=1, sides="one-sided", orientation=
         devmode = printer_info.get("pDevMode")
         if devmode is None:
             devmode = win32print.GetPrinter(hprinter, 2)["pDevMode"]
-        devmode = _apply_print_options(devmode, orientation=orientation, copies=copies, sides=sides)
+        if use_document_orientation and orientation == IPP_ORIENT_PORTRAIT and num_pages:
+            first_page = doc.load_page(0).rect
+            if first_page.width > first_page.height:
+                orientation = IPP_ORIENT_LANDSCAPE
+        devmode = _apply_print_options(devmode, orientation=orientation, sides=sides)
 
         hdc = win32ui.CreateDC()
         try:
             hdc.CreatePrinterDC(printer_name)
-            try:
-                hdc.ResetDC(devmode)
-            except Exception:
-                pass
+            _reset_printer_dc(hdc, devmode)
+            geometry = _get_page_geometry(hdc)
+            margin_pixels = _get_margin_pixels(hdc, margins)
             hdc.StartDoc(printer_name)
 
             for _ in range(copies):
@@ -314,15 +331,9 @@ def print_pdf(printer_name, pdf_bytes, copies=1, sides="one-sided", orientation=
                     zoom = 300 / 72
                     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
                     img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    img, rotated = _orient_image_for_page(img, orientation)
-                    if rotated:
-                        logger.info("Applied orientation rotation for PDF page %d: orientation=%d, size=%dx%d", page_num + 1, orientation, img.width, img.height)
-
-                    page_width, page_height, offset_x, offset_y = _get_page_geometry(hdc)
-                    margin_pixels = _get_margin_pixels(hdc, margins)
-                    img_width, img_height = img.size
-                    draw_rect = _get_draw_rect(img_width, img_height, page_width, page_height, offset_x, offset_y, margins=margin_pixels)
-                    _log_draw_geometry("PDF", img_width, img_height, page_width, page_height, offset_x, offset_y, draw_rect, orientation, margin_pixels)
+                    img = _orient_image_for_page(img, orientation, geometry, use_document_orientation)
+                    draw_rect = _get_draw_rect(img.width, img.height, geometry, margin_pixels)
+                    _log_draw_geometry("PDF", img, geometry, draw_rect, orientation, margin_pixels)
 
                     dib = ImageWin.Dib(img)
                     hdc.StartPage()

@@ -779,7 +779,8 @@ def _print_document(pname, doc_data, doc_format, copies=1, sides="one-sided", or
 
     doc_format = doc_format.lower()
     if doc_format in ipp_proto.PDF_FORMAT_NAMES:
-        winprint.print_pdf(pname, doc_data, copies=copies, sides=sides, orientation=orientation, margins=margins)
+        winprint.print_pdf(pname, doc_data, copies=copies, sides=sides, orientation=orientation,
+                           margins=margins, use_document_orientation=doc_format == "application/pclm")
     elif doc_format in ipp_proto.IMAGE_FORMATS:
         winprint.print_image(pname, doc_data, copies=copies, sides=sides, orientation=orientation, margins=margins)
     elif doc_format in ipp_proto.RAW_FORMATS:

@@ -10,7 +10,7 @@ import logging
 import socket
 import threading
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
 from . import ipp as ipp_proto
@@ -19,6 +19,11 @@ from . import docrender
 from .netutils import get_local_ip
 
 logger = logging.getLogger("PrintSVC.Server")
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
+REQUEST_IDLE_SECONDS = 10
+REQUEST_BODY_SECONDS = 120
+MAX_HTTP_CONNECTIONS = 8
+MAX_ACTIVE_JOBS = 4
 
 
 class JobStore:
@@ -30,8 +35,11 @@ class JobStore:
         self._next_id = 1
 
     def create_job(self, printer_uri, username="unknown", job_name="Untitled",
-                   document_format="application/pdf", copies=1, sides="one-sided"):
+                   document_format="application/pdf", copies=1, sides="one-sided",
+                   orientation=3, control=None):
         with self._lock:
+            if sum(job["control"] is not None for job in self._jobs.values()) >= MAX_ACTIVE_JOBS:
+                return None, None
             jid = self._next_id
             self._next_id += 1
             job = {
@@ -42,6 +50,8 @@ class JobStore:
                 "document_format": document_format,
                 "copies": copies,
                 "sides": sides,
+                "orientation": orientation,
+                "control": control,
                 "state": "pending",
                 "state_reason": "none",
                 "created_at": time.time(),
@@ -54,8 +64,33 @@ class JobStore:
 
     def update_job(self, job_id, **kwargs):
         with self._lock:
-            if job_id in self._jobs:
-                self._jobs[job_id].update(kwargs)
+            job = self._jobs.get(job_id)
+            if job is None or job["state"] == "canceled":
+                return False
+            job.update(kwargs)
+            return True
+
+    def clear_control(self, job_id):
+        with self._lock:
+            self._jobs[job_id]["control"] = None
+
+    def cancel_job(self, job_id):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return ipp_proto.CLIENT_ERROR_NOT_FOUND
+            if job["state"] in ("completed", "aborted", "canceled"):
+                return ipp_proto.CLIENT_ERROR_GONE
+            control = job["control"]
+        try:
+            if control is not None:
+                control.cancel()
+        except Exception:
+            logger.warning("Windows could not cancel job #%d", job_id, exc_info=True)
+            return ipp_proto.SERVER_ERROR_DEVICE_ERROR
+        with self._lock:
+            job.update(state="canceled", completed_at=time.time(), message="Canceled by user")
+        return ipp_proto.OK
 
     def get_job(self, job_id):
         with self._lock:
@@ -87,6 +122,10 @@ printer_config = {}
 server_port = 631
 IPP_HEX_PREVIEW_BYTES = 256
 _started_at = time.monotonic()
+
+
+def _printer_up_time():
+    return 1 + int(time.monotonic() - _started_at)
 
 
 def _format_hex_preview(data, max_bytes=IPP_HEX_PREVIEW_BYTES):
@@ -123,7 +162,9 @@ def _parse_print_options(req):
 
     for attr in _iter_request_attrs(req):
         if attr.name == "copies":
-            options["copies"] = int(attr.value)
+            if attr.tag != ipp_proto.TAG_INTEGER or type(attr.value) is not int:
+                raise ValueError("copies must be an IPP integer")
+            options["copies"] = attr.value
         elif attr.name == "sides":
             options["sides"] = attr.value
         elif attr.name == "orientation-requested":
@@ -134,8 +175,14 @@ def _parse_print_options(req):
     return options
 
 
+def _copies_limit(doc_format):
+    return 1 if doc_format.lower() in ipp_proto.RAW_FORMATS else ipp_proto.MAX_COPIES
+
+
 class IPPHandler(BaseHTTPRequestHandler):
     """HTTP request handler that understands IPP protocol."""
+
+    timeout = REQUEST_IDLE_SECONDS
 
     # Suppress default logging (we do our own)
     def log_message(self, format, *args):
@@ -166,45 +213,90 @@ class IPPHandler(BaseHTTPRequestHandler):
         """Handle POST requests - primarily IPP print jobs."""
         content_type = self.headers.get("Content-Type", "")
         transfer_encoding = self.headers.get("Transfer-Encoding", "").lower()
-        content_length = int(self.headers.get("Content-Length", 0))
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length < 0:
+                raise ValueError
+        except ValueError:
+            self.send_error(400, "Invalid Content-Length")
+            return
 
         logger.debug("POST %s from %s, Content-Type: %s, Transfer-Encoding: %s, Length: %d",
                      self.path, self.client_address, content_type, transfer_encoding, content_length)
 
-        if "application/ipp" in content_type:
+        is_ipp = "application/ipp" in content_type
+        if not is_ipp and content_type != "application/json":
+            self.send_error(400, "Unsupported Content-Type")
+            return
+        try:
             body = self._read_request_body(content_length, transfer_encoding)
+        except OverflowError:
+            self.send_error(413, "Request body too large")
+            return
+        except (socket.timeout, TimeoutError):
+            self.send_error(408, "Request body timed out")
+            return
+        except (ValueError, EOFError):
+            self.send_error(400, "Invalid request body")
+            return
+        if is_ipp:
             self._handle_ipp_request(body)
-        elif content_type == "application/json":
-            body = self.rfile.read(content_length) if content_length > 0 else b""
-            self._handle_json_api(body)
         else:
-            self.send_response(400)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"Unsupported Content-Type")
+            self._handle_json_api(body)
 
     def _read_request_body(self, content_length, transfer_encoding):
+        deadline = time.monotonic() + REQUEST_BODY_SECONDS
+        body = bytearray()
         if transfer_encoding == "chunked":
-            return self._read_chunked_body()
-        return self.rfile.read(content_length) if content_length > 0 else b""
+            self._read_chunked_body(body, deadline)
+        elif transfer_encoding:
+            raise ValueError("Unsupported transfer encoding")
+        else:
+            self._read_bytes(body, content_length, deadline)
+        return bytes(body)
 
-    def _read_chunked_body(self):
-        chunks = []
+    def _read_bytes(self, body, size, deadline):
+        if len(body) + size > MAX_REQUEST_BYTES:
+            raise OverflowError
+        while size:
+            self._check_body_deadline(deadline)
+            data = self.rfile.read1(min(size, 65536))
+            if not data:
+                raise EOFError
+            body.extend(data)
+            size -= len(data)
+
+    def _check_body_deadline(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        self.connection.settimeout(min(self.timeout, remaining))
+
+    def _read_chunked_body(self, body, deadline):
         while True:
-            size_line = self.rfile.readline().strip()
-            if not size_line:
-                break
-            size = int(size_line.split(b";", 1)[0], 16)
+            self._check_body_deadline(deadline)
+            size_line = self.rfile.readline(1024)
+            if not size_line.endswith(b"\r\n"):
+                raise ValueError("Invalid chunk header")
+            size_text = size_line.split(b";", 1)[0].strip()
+            if not size_text or any(char not in b"0123456789abcdefABCDEF" for char in size_text):
+                raise ValueError("Invalid chunk size")
+            size = int(size_text, 16)
             if size == 0:
+                trailer_bytes = 0
                 while True:
-                    line = self.rfile.readline()
-                    if line in (b"\r\n", b"\n", b""):
-                        break
-                break
-            chunk = self.rfile.read(size)
-            chunks.append(chunk)
-            self.rfile.read(2)
-        return b"".join(chunks)
+                    self._check_body_deadline(deadline)
+                    line = self.rfile.readline(8192)
+                    if line == b"\r\n":
+                        return
+                    trailer_bytes += len(line)
+                    if not line.endswith(b"\r\n") or trailer_bytes >= 8192:
+                        raise ValueError("Invalid chunk trailer")
+            self._read_bytes(body, size, deadline)
+            terminator = bytearray()
+            self._read_bytes(terminator, 2, deadline)
+            if terminator != b"\r\n":
+                raise ValueError("Invalid chunk terminator")
 
     # ---- IPP Request Handling ----
 
@@ -313,7 +405,7 @@ class IPPHandler(BaseHTTPRequestHandler):
             state_reason=state_reason,
             accepting_jobs=accepting_jobs,
             queued_job_count=active_jobs,
-            printer_up_time=1 + int(time.monotonic() - _started_at),
+            printer_up_time=_printer_up_time(),
             host_ip=local_ip,
             host_port=server_port,
             printer_uuid=printer_uuid,
@@ -353,6 +445,15 @@ class IPPHandler(BaseHTTPRequestHandler):
             logger.warning("Print-Job: unsupported format %s", doc_format)
             return self._ipp_error(req, ipp_proto.CLIENT_ERROR_DOCUMENT_FORMAT_NOT_SUPPORTED)
 
+        try:
+            print_options = _parse_print_options(req)
+        except (TypeError, ValueError):
+            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_BAD_REQUEST)
+        copies = print_options["copies"]
+        if not 1 <= copies <= _copies_limit(doc_format):
+            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_ATTRIBUTES_OR_VALUES_NOT_SUPPORTED,
+                                   [("copies", ipp_proto.TAG_INTEGER, copies)])
+
         pname = printer_name
         if not pname:
             pname = winprint.find_printer()
@@ -363,8 +464,6 @@ class IPPHandler(BaseHTTPRequestHandler):
         job_name = req.job_name or "PrintSVC Job"
         username = req.username or "unknown"
 
-        print_options = _parse_print_options(req)
-        copies = print_options["copies"]
         sides = print_options["sides"]
         orientation = print_options["orientation"]
         margins = print_options["margins"]
@@ -385,31 +484,45 @@ class IPPHandler(BaseHTTPRequestHandler):
         printer_uri = f"ipp://{local_ip}:{server_port}/ipp/print"
 
         # Create job record
-        jid, job_record = job_store.create_job(
+        control = winprint.PrintJobControl(pname)
+        jid, _ = job_store.create_job(
             printer_uri=printer_uri,
             username=username,
             job_name=job_name,
             document_format=doc_format,
             copies=copies,
             sides=sides,
+            orientation=orientation,
+            control=control,
         )
-        # Store orientation in job record for the print thread
-        job_record["orientation"] = orientation
+        if jid is None:
+            return self._ipp_error(req, ipp_proto.SERVER_ERROR_BUSY)
 
         # Start printing in background thread
         def _do_print():
             try:
-                job_store.update_job(jid, state="processing")
-                _print_document(pname, req.document, doc_format, copies, sides, orientation, margins=margins)
-                job_store.update_job(jid, state="completed", completed_at=time.time(),
-                                     message="Printed successfully")
-                logger.info("Job #%d completed: %s", jid, job_name)
+                if not job_store.update_job(jid, state="processing", processed_at=time.time()):
+                    return
+                _print_document(pname, req.document, doc_format, copies, sides, orientation,
+                                margins=margins, control=control)
+                if job_store.update_job(jid, state="completed", completed_at=time.time(),
+                                        message="Printed successfully"):
+                    logger.info("Job #%d completed: %s", jid, job_name)
+            except winprint.PrintCanceled:
+                pass
             except Exception as e:
-                logger.error("Job #%d failed: %s", jid, e, exc_info=True)
-                job_store.update_job(jid, state="aborted", message=str(e))
+                if job_store.update_job(jid, state="aborted", completed_at=time.time(), message=str(e)):
+                    logger.error("Job #%d failed: %s", jid, e, exc_info=True)
+            finally:
+                job_store.clear_control(jid)
 
         t = threading.Thread(target=_do_print, daemon=True, name=f"PrintJob-{jid}")
-        t.start()
+        try:
+            t.start()
+        except RuntimeError:
+            job_store.update_job(jid, state="aborted", completed_at=time.time())
+            job_store.clear_control(jid)
+            return self._ipp_error(req, ipp_proto.SERVER_ERROR_TEMPORARY_ERROR)
 
         # Build response
         op_attrs = [
@@ -426,6 +539,7 @@ class IPPHandler(BaseHTTPRequestHandler):
             document_format=doc_format,
             copies=copies,
             sides=sides,
+            printer_up_time=_printer_up_time(),
         )
 
         response = ipp_proto.encode_ipp_response(
@@ -441,6 +555,13 @@ class IPPHandler(BaseHTTPRequestHandler):
         if not _supports_document_format(doc_format):
             logger.warning("Validate-Job: unsupported format %s", doc_format)
             return self._ipp_error(req, ipp_proto.CLIENT_ERROR_DOCUMENT_FORMAT_NOT_SUPPORTED)
+        try:
+            copies = _parse_print_options(req)["copies"]
+        except (TypeError, ValueError):
+            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_BAD_REQUEST)
+        if not 1 <= copies <= _copies_limit(doc_format):
+            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_ATTRIBUTES_OR_VALUES_NOT_SUPPORTED,
+                                   [("copies", ipp_proto.TAG_INTEGER, copies)])
 
         op_attrs = [
             ("attributes-charset", ipp_proto.TAG_CHARSET, "utf-8"),
@@ -479,6 +600,7 @@ class IPPHandler(BaseHTTPRequestHandler):
 
         job_groups = []
         returned_jobs = []
+        printer_up_time = _printer_up_time()
         for j in jobs:
             if (j["state"] in terminal_states) != (which_jobs == "completed"):
                 continue
@@ -493,6 +615,7 @@ class IPPHandler(BaseHTTPRequestHandler):
                 document_format=j["document_format"],
                 copies=j["copies"],
                 sides=j["sides"],
+                printer_up_time=printer_up_time,
             ))
             returned_jobs.append((j["id"], j["state"]))
             if limit and len(job_groups) >= limit:
@@ -507,8 +630,7 @@ class IPPHandler(BaseHTTPRequestHandler):
         )
         return response
 
-    def _ipp_get_job_attrs(self, req):
-        """Handle Get-Job-Attributes request."""
+    def _find_requested_job(self, req):
         job_id_val = req.get_op_attr("job-id")
         job_uri = req.get_op_attr("job-uri")
         try:
@@ -516,13 +638,20 @@ class IPPHandler(BaseHTTPRequestHandler):
                 job_id_val = int(urlsplit(job_uri).path.rsplit("/", 1)[-1])
             job_id = int(job_id_val)
         except (TypeError, ValueError):
-            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_BAD_REQUEST)
+            return None, ipp_proto.CLIENT_ERROR_BAD_REQUEST
 
         job = job_store.get_job(job_id)
         if not job:
-            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_NOT_FOUND)
+            return None, ipp_proto.CLIENT_ERROR_NOT_FOUND
         if job_uri is not None and job_uri != ipp_proto.make_job_uri(job["printer_uri"], job_id):
-            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_NOT_FOUND)
+            return None, ipp_proto.CLIENT_ERROR_NOT_FOUND
+        return job, ipp_proto.OK
+
+    def _ipp_get_job_attrs(self, req):
+        """Handle Get-Job-Attributes request."""
+        job, status = self._find_requested_job(req)
+        if job is None:
+            return self._ipp_error(req, status)
 
         op_attrs = [
             ("attributes-charset", ipp_proto.TAG_CHARSET, "utf-8"),
@@ -537,6 +666,7 @@ class IPPHandler(BaseHTTPRequestHandler):
             document_format=job["document_format"],
             copies=job["copies"],
             sides=job["sides"],
+            printer_up_time=_printer_up_time(),
         )
 
         response = ipp_proto.encode_ipp_response(
@@ -548,19 +678,13 @@ class IPPHandler(BaseHTTPRequestHandler):
 
     def _ipp_cancel_job(self, req):
         """Handle Cancel-Job request."""
-        job_id_val = req.get_op_attr("job-id")
-        if job_id_val is None:
-            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_BAD_REQUEST)
-
-        job = job_store.get_job(int(job_id_val))
-        if not job:
-            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_NOT_FOUND)
-
-        if job["state"] in ("completed", "aborted", "canceled"):
-            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_GONE)
-
-        job_store.update_job(int(job_id_val), state="canceled", message="Canceled by user")
-        logger.info("Job #%s canceled", job_id_val)
+        job, status = self._find_requested_job(req)
+        if job is None:
+            return self._ipp_error(req, status)
+        status = job_store.cancel_job(job["id"])
+        if status != ipp_proto.OK:
+            return self._ipp_error(req, status)
+        logger.info("Job #%s canceled", job["id"])
 
         op_attrs = [
             ("attributes-charset", ipp_proto.TAG_CHARSET, "utf-8"),
@@ -571,14 +695,15 @@ class IPPHandler(BaseHTTPRequestHandler):
         )
         return response
 
-    def _ipp_error(self, req, status_code):
+    def _ipp_error(self, req, status_code, unsupported_attrs=None):
         """Build a simple error IPP response."""
         op_attrs = [
             ("attributes-charset", ipp_proto.TAG_CHARSET, "utf-8"),
             ("attributes-natural-language", ipp_proto.TAG_NATURAL_LANGUAGE, "en"),
         ]
         logger.warning("IPP error response: %s", ipp_proto.status_str(status_code))
-        return ipp_proto.encode_ipp_response(req.version_major, req.version_minor, status_code, req.request_id, op_attrs)
+        return ipp_proto.encode_ipp_response(req.version_major, req.version_minor, status_code, req.request_id,
+                                            op_attrs, unsupported_attrs=unsupported_attrs)
 
     # ---- HTTP API and Status Pages ----
 
@@ -772,7 +897,8 @@ def _supports_document_format(doc_format):
             or docrender.is_office_format(doc_format.lower()))
 
 
-def _print_document(pname, doc_data, doc_format, copies=1, sides="one-sided", orientation=3, margins=None):
+def _print_document(pname, doc_data, doc_format, copies=1, sides="one-sided", orientation=3,
+                    margins=None, control=None):
     """Dispatch a print job to the appropriate printer backend."""
     logger.info("Printing %d bytes to %s (format=%s, copies=%d, sides=%s, orientation=%d)",
                 len(doc_data), pname, doc_format, copies, sides, orientation)
@@ -780,17 +906,48 @@ def _print_document(pname, doc_data, doc_format, copies=1, sides="one-sided", or
     doc_format = doc_format.lower()
     if doc_format in ipp_proto.PDF_FORMAT_NAMES:
         winprint.print_pdf(pname, doc_data, copies=copies, sides=sides, orientation=orientation,
-                           margins=margins, use_document_orientation=doc_format == "application/pclm")
+                           margins=margins, use_document_orientation=doc_format == "application/pclm",
+                           control=control)
     elif doc_format in ipp_proto.IMAGE_FORMATS:
-        winprint.print_image(pname, doc_data, copies=copies, sides=sides, orientation=orientation, margins=margins)
+        winprint.print_image(pname, doc_data, copies=copies, sides=sides, orientation=orientation,
+                             margins=margins, control=control)
     elif doc_format in ipp_proto.RAW_FORMATS:
-        winprint.print_raw(pname, doc_data)
+        winprint.print_raw(pname, doc_data, control=control)
     elif docrender.is_office_format(doc_format):
         logger.info("Converting Office document (%s) to PDF for printing", doc_format)
         pdf_data = docrender.office_to_pdf(doc_data, doc_format)
-        winprint.print_pdf(pname, pdf_data, copies=copies, sides=sides, orientation=orientation, margins=margins)
+        winprint.print_pdf(pname, pdf_data, copies=copies, sides=sides, orientation=orientation,
+                           margins=margins, control=control)
     else:
         raise ValueError(f"Unsupported document format: {doc_format}")
+
+
+class _IPPHTTPServer(ThreadingHTTPServer):
+    def __init__(self, address):
+        super().__init__(address, IPPHandler)
+        self._connections = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._connections.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
 
 
 class IPPServer:
@@ -801,15 +958,12 @@ class IPPServer:
         self.port = port
         self._server = None
         self._thread = None
-        self._running = False
 
     def start(self):
         """Start the HTTP/IPP server."""
         try:
-            self._server = HTTPServer((self.host, self.port), IPPHandler)
-            self._server.timeout = 0.5
-            self._running = True
-            self._thread = threading.Thread(target=self._run, daemon=True, name="IPPServer")
+            self._server = _IPPHTTPServer((self.host, self.port))
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="IPPServer")
             self._thread.start()
             logger.info("IPP server running on %s:%d", self.host, self.port)
             return True
@@ -817,22 +971,12 @@ class IPPServer:
             logger.error("Failed to start IPP server on %s:%d: %s", self.host, self.port, e)
             return False
 
-    def _run(self):
-        """Server main loop."""
-        while self._running:
-            try:
-                self._server.handle_request()
-            except OSError:
-                break
-            except Exception as e:
-                if self._running:
-                    logger.warning("Server handler error: %s", e)
-
     def stop(self):
         """Stop the server."""
-        self._running = False
         if self._server:
             try:
+                if self._thread and self._thread.is_alive():
+                    self._server.shutdown()
                 self._server.server_close()
             except Exception as e:
                 logger.warning("Error closing server: %s", e)

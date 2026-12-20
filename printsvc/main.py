@@ -330,17 +330,17 @@ def main():
     parser = argparse.ArgumentParser(description="PrintSVC - Network Print Service for legacy printers")
     parser.add_argument("--config", "-c", type=str, help="Path to config file")
     parser.add_argument("--printer", "-p", type=str, help="Printer name to use")
-    parser.add_argument("--port", type=int, default=631, help="IPP server port (default: 631)")
+    parser.add_argument("--port", type=int, help="Override the configured IPP server port")
     parser.add_argument("--no-mdns", action="store_true", help="Disable mDNS advertising")
     parser.add_argument("--log-file", type=str, default="", help="Log file path")
-    parser.add_argument("--log-level", type=str, default="INFO", help="Log level (DEBUG, INFO, WARNING, ERROR)")
+    parser.add_argument("--log-level", type=str, help="Override the configured log level")
     parser.add_argument("--install-service", action="store_true", help="Install as Windows service (srvany)")
     args = parser.parse_args()
 
-    config = load_config()
+    config = load_config(args.config)
     if args.printer:
         config["printer_name"] = args.printer
-    if args.port:
+    if args.port is not None:
         config["ipp_port"] = args.port
     if args.log_file:
         config["log_file"] = args.log_file
@@ -352,7 +352,7 @@ def main():
     level = getattr(logging, config.get("log_level", "INFO").upper(), logging.INFO)
     log_file = config.get("log_file", "")
     if log_file and not os.path.isabs(log_file):
-        exe_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        exe_dir = os.path.dirname(os.path.abspath(args.config or sys.argv[0]))
         log_file = os.path.join(exe_dir, log_file)
     log = setup_logging(log_file=log_file, level=level)
 

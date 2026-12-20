@@ -22,9 +22,9 @@ def get_config_path():
     return os.path.join(exe_dir, "printsvc.json")
 
 
-def load_config():
+def load_config(path=None):
     config = dict(DEFAULT_CONFIG)
-    config_path = get_config_path()
+    config_path = path or get_config_path()
     if os.path.exists(config_path):
         try:
             with open(config_path, "r", encoding="utf-8") as f:

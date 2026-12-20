@@ -4,6 +4,10 @@ Handles printer discovery, image and PDF printing via Windows driver.
 """
 import io
 import logging
+import ctypes
+from ctypes import wintypes
+from contextlib import contextmanager
+import threading
 import os
 import tempfile
 import time
@@ -42,6 +46,76 @@ IPP_ORIENT_PORTRAIT = 3
 IPP_ORIENT_LANDSCAPE = 4
 IPP_ORIENT_REVERSE_LANDSCAPE = 5
 IPP_ORIENT_REVERSE_PORTRAIT = 6
+
+
+class PrintCanceled(Exception):
+    pass
+
+
+class PrintJobControl:
+    """Coordinate cancellation with Windows spool job creation."""
+
+    def __init__(self, printer_name):
+        self.printer_name = printer_name
+        self._lock = threading.Lock()
+        self._canceled = threading.Event()
+        self._spool_id = None
+
+    def check(self):
+        if self._canceled.is_set():
+            raise PrintCanceled()
+
+    def start(self, start_doc):
+        with self._lock:
+            self.check()
+            self._spool_id = start_doc()
+
+    def cancel(self):
+        import win32print
+
+        with self._lock:
+            if self._spool_id is not None:
+                handle = win32print.OpenPrinter(self.printer_name)
+                try:
+                    win32print.SetJob(handle, self._spool_id, 0, None, win32print.JOB_CONTROL_DELETE)
+                finally:
+                    win32print.ClosePrinter(handle)
+            self._canceled.set()
+
+
+class _DocInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_int), ("lpszDocName", wintypes.LPCWSTR),
+        ("lpszOutput", wintypes.LPCWSTR), ("lpszDatatype", wintypes.LPCWSTR),
+        ("fwType", wintypes.DWORD),
+    ]
+
+
+def _start_gdi_doc(hdc, name):
+    # PyCDC.StartDoc discards the Windows spool job ID.
+    start_doc = ctypes.WinDLL("gdi32", use_last_error=True).StartDocW
+    start_doc.argtypes = (wintypes.HDC, ctypes.POINTER(_DocInfo))
+    start_doc.restype = ctypes.c_int
+    info = _DocInfo(ctypes.sizeof(_DocInfo), name)
+    spool_id = start_doc(hdc.GetHandleOutput(), ctypes.byref(info))
+    if spool_id <= 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return spool_id
+
+
+@contextmanager
+def _spool_document(control, start_doc, end_doc, abort_doc):
+    control.start(start_doc)
+    try:
+        yield
+        control.check()
+        end_doc()
+    except Exception:
+        try:
+            abort_doc()
+        except Exception:
+            logger.debug("Unable to abort spooling", exc_info=True)
+        raise
 
 def _margin_to_pixels(value, dpi):
     return int(round((value / 100.0) / 25.4 * dpi))
@@ -82,14 +156,18 @@ def _get_page_geometry(hdc):
     return page_width, page_height, offset_x, offset_y, hdc.GetDeviceCaps(HORZRES), hdc.GetDeviceCaps(VERTRES)
 
 
-def _reset_printer_dc(hdc, devmode):
+def _reset_printer_dc(hdc, devmode, required=False):
     if devmode is None:
+        if required:
+            raise RuntimeError("Printer driver did not provide a DEVMODE")
         return
     import win32gui
 
     try:
         win32gui.ResetDC(hdc.GetHandleOutput(), devmode)
     except Exception as exc:
+        if required:
+            raise
         logger.warning("Printer driver rejected job settings: %s", exc)
 
 
@@ -240,13 +318,15 @@ def get_printer_status(printer_name):
         return -1
 
 
-def print_image(printer_name, image_bytes, page_size=None, orientation=IPP_ORIENT_PORTRAIT, copies=1, sides="one-sided", margins=None):
+def print_image(printer_name, image_bytes, page_size=None, orientation=IPP_ORIENT_PORTRAIT,
+                copies=1, sides="one-sided", margins=None, control=None):
     """
     Print an image (PNG, JPEG, etc.) via Windows GDI.
     """
     import win32print
     import win32ui
 
+    control = control or PrintJobControl(printer_name)
     image = Image.open(io.BytesIO(image_bytes))
     img_width, img_height = image.size
 
@@ -275,13 +355,12 @@ def print_image(printer_name, image_bytes, page_size=None, orientation=IPP_ORIEN
             draw_rect = _get_draw_rect(img_width, img_height, geometry, margin_pixels)
             _log_draw_geometry("Image", image, geometry, draw_rect, orientation, margin_pixels)
 
-            hdc.StartDoc(printer_name)
-            for _ in range(copies):
-                hdc.StartPage()
-                dib.draw(hdc.GetHandleOutput(), draw_rect)
-                hdc.EndPage()
-
-            hdc.EndDoc()
+            with _spool_document(control, lambda: _start_gdi_doc(hdc, printer_name), hdc.EndDoc, hdc.AbortDoc):
+                for _ in range(copies):
+                    control.check()
+                    hdc.StartPage()
+                    dib.draw(hdc.GetHandleOutput(), draw_rect)
+                    hdc.EndPage()
             logger.info("Printed image (%dx%d) -> %s", img_width, img_height, printer_name)
         finally:
             hdc.DeleteDC()
@@ -290,7 +369,7 @@ def print_image(printer_name, image_bytes, page_size=None, orientation=IPP_ORIEN
 
 
 def print_pdf(printer_name, pdf_bytes, copies=1, sides="one-sided", orientation=IPP_ORIENT_PORTRAIT,
-              margins=None, use_document_orientation=False):
+              margins=None, use_document_orientation=False, control=None):
     """
     Print a PDF by rendering each page to an image and sending to GDI.
     Uses PyMuPDF (fitz) for PDF rendering.
@@ -298,7 +377,12 @@ def print_pdf(printer_name, pdf_bytes, copies=1, sides="one-sided", orientation=
     if fitz is None:
         raise RuntimeError("PyMuPDF (fitz) is not available. Install with: pip install PyMuPDF")
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    control = control or PrintJobControl(printer_name)
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        _print_pdf_pages(printer_name, doc, copies, sides, orientation, margins, use_document_orientation, control)
+
+
+def _print_pdf_pages(printer_name, doc, copies, sides, orientation, margins, use_document_orientation, control):
     num_pages = len(doc)
     logger.info("Printing PDF with %d pages -> %s", num_pages, printer_name)
 
@@ -311,58 +395,73 @@ def print_pdf(printer_name, pdf_bytes, copies=1, sides="one-sided", orientation=
         devmode = printer_info.get("pDevMode")
         if devmode is None:
             devmode = win32print.GetPrinter(hprinter, 2)["pDevMode"]
-        if use_document_orientation and orientation == IPP_ORIENT_PORTRAIT and num_pages:
-            first_page = doc.load_page(0).rect
-            if first_page.width > first_page.height:
-                orientation = IPP_ORIENT_LANDSCAPE
-        devmode = _apply_print_options(devmode, orientation=orientation, sides=sides)
-
         hdc = win32ui.CreateDC()
         try:
             hdc.CreatePrinterDC(printer_name)
+            first_page = doc.load_page(0).rect
+            page_orientation = _pdf_page_orientation(first_page, orientation, use_document_orientation)
+            devmode = _apply_print_options(devmode, orientation=page_orientation, sides=sides)
             _reset_printer_dc(hdc, devmode)
             geometry = _get_page_geometry(hdc)
             margin_pixels = _get_margin_pixels(hdc, margins)
-            hdc.StartDoc(printer_name)
+            with _spool_document(control, lambda: _start_gdi_doc(hdc, printer_name), hdc.EndDoc, hdc.AbortDoc):
+                for _ in range(copies):
+                    for page in doc:
+                        control.check()
+                        next_orientation = _pdf_page_orientation(page.rect, orientation, use_document_orientation)
+                        if next_orientation != page_orientation:
+                            page_orientation = next_orientation
+                            _apply_print_options(devmode, orientation=page_orientation, sides=sides)
+                            _reset_printer_dc(hdc, devmode, required=True)
+                            geometry = _get_page_geometry(hdc)
+                            margin_pixels = _get_margin_pixels(hdc, margins)
 
-            for _ in range(copies):
-                for page_num in range(num_pages):
-                    page = doc.load_page(page_num)
-                    zoom = 300 / 72
-                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-                    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    img = _orient_image_for_page(img, orientation, geometry, use_document_orientation)
-                    draw_rect = _get_draw_rect(img.width, img.height, geometry, margin_pixels)
-                    _log_draw_geometry("PDF", img, geometry, draw_rect, orientation, margin_pixels)
-
-                    dib = ImageWin.Dib(img)
-                    hdc.StartPage()
-                    dib.draw(hdc.GetHandleOutput(), draw_rect)
-                    hdc.EndPage()
-
-            hdc.EndDoc()
+                        zoom = 300 / 72
+                        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+                        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                        img = _orient_image_for_page(img, page_orientation, geometry, use_document_orientation)
+                        draw_rect = _get_draw_rect(img.width, img.height, geometry, margin_pixels)
+                        _log_draw_geometry("PDF", img, geometry, draw_rect, page_orientation, margin_pixels)
+                        dib = ImageWin.Dib(img)
+                        control.check()
+                        hdc.StartPage()
+                        dib.draw(hdc.GetHandleOutput(), draw_rect)
+                        hdc.EndPage()
             logger.info("PDF printed: %d pages, %d copies", num_pages, copies)
         finally:
             hdc.DeleteDC()
-            doc.close()
     finally:
         win32print.ClosePrinter(hprinter)
 
 
-def print_raw(printer_name, data, doc_name="PrintSVC Job"):
+def _pdf_page_orientation(rect, requested, use_document_orientation):
+    if not use_document_orientation:
+        return requested
+    reverse = requested in (IPP_ORIENT_REVERSE_PORTRAIT, IPP_ORIENT_REVERSE_LANDSCAPE)
+    if rect.width > rect.height:
+        return IPP_ORIENT_REVERSE_LANDSCAPE if reverse else IPP_ORIENT_LANDSCAPE
+    return IPP_ORIENT_REVERSE_PORTRAIT if reverse else IPP_ORIENT_PORTRAIT
+
+
+def print_raw(printer_name, data, doc_name="PrintSVC Job", control=None):
     """
     Send raw data directly to printer driver.
     For use with formats the driver can handle natively (e.g. already-rendered data).
     """
     import win32print
+    control = control or PrintJobControl(printer_name)
     try:
         h = win32print.OpenPrinter(printer_name)
         try:
-            win32print.StartDocPrinter(h, 1, (doc_name, None, "RAW"))
-            win32print.StartPagePrinter(h)
-            win32print.WritePrinter(h, data)
-            win32print.EndPagePrinter(h)
-            win32print.EndDocPrinter(h)
+            with _spool_document(
+                control, lambda: win32print.StartDocPrinter(h, 1, (doc_name, None, "RAW")),
+                lambda: win32print.EndDocPrinter(h), lambda: win32print.AbortPrinter(h),
+            ):
+                control.check()
+                win32print.StartPagePrinter(h)
+                if win32print.WritePrinter(h, data) != len(data):
+                    raise OSError("Windows accepted only part of the RAW document")
+                win32print.EndPagePrinter(h)
             logger.info("Raw data sent to %s (%d bytes)", printer_name, len(data))
         finally:
             win32print.ClosePrinter(h)

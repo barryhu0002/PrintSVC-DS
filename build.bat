@@ -34,7 +34,7 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 REM ---- Check architecture (32-bit required) ----
-"%PYTHON_CMD%" -c "import struct; exit(8 if struct.calcsize('P') != 4 else 0)" 2>nul
+"%PYTHON_CMD%" -c "import struct, sys; sys.exit(0 if struct.calcsize('P') == 4 else 8)"
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [ERROR] Python must be 32-bit for Win7 32-bit compatibility.
@@ -48,9 +48,8 @@ if %ERRORLEVEL% NEQ 0 (
 echo [OK] Python is 32-bit
 echo.
 
-REM ---- Install/upgrade dependencies ----
-echo [Step 1/5] Installing dependencies...
-"%PYTHON_CMD%" -m pip install --upgrade pip -q
+REM ---- Install dependencies ----
+echo [Step 1/4] Installing dependencies...
 "%PYTHON_CMD%" -m pip install -r requirements.txt
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] pip install failed
@@ -60,26 +59,8 @@ if %ERRORLEVEL% NEQ 0 (
 echo [OK] Dependencies installed
 echo.
 
-REM ---- Locate pywin32 runtime DLLs ----
-for /f "usebackq delims=" %%P in (`"%PYTHON_CMD%" -c "import os, site; paths = site.getsitepackages() + [site.getusersitepackages()]; matches = [os.path.join(p, 'pywin32_system32') for p in paths if os.path.exists(os.path.join(p, 'pywin32_system32', 'pythoncom38.dll'))]; print(matches[0] if matches else '')"`) do set PYWIN32_SYSTEM32=%%P
-if not exist "%PYWIN32_SYSTEM32%\pythoncom38.dll" (
-    echo [ERROR] pythoncom38.dll not found in %PYWIN32_SYSTEM32%
-    pause
-    exit /b 1
-)
-if not exist "%PYWIN32_SYSTEM32%\pywintypes38.dll" (
-    echo [ERROR] pywintypes38.dll not found in %PYWIN32_SYSTEM32%
-    pause
-    exit /b 1
-)
-
 REM ---- Run PyInstaller ----
-echo [Step 2/5] Cleaning previous build...
-if exist "dist\PrintSVC" rmdir /s /q "dist\PrintSVC"
-if exist "build\PrintSVC" rmdir /s /q "build\PrintSVC"
-if exist "dist\PrintSVC.exe" del /q "dist\PrintSVC.exe"
-
-echo [Step 3/5] Building executable (this may take several minutes)...
+echo [Step 2/4] Building executable (this may take several minutes)...
 "%PYTHON_CMD%" -m PyInstaller --clean --noconfirm printsvc.spec
 
 if %ERRORLEVEL% NEQ 0 (
@@ -92,12 +73,13 @@ echo [OK] Build completed
 echo.
 
 REM ---- Copy config and create helper scripts ----
-echo [Step 4/5] Setting up distribution folder...
+echo [Step 3/4] Setting up distribution folder...
 set DIST_DIR=dist\PrintSVC
 mkdir "%DIST_DIR%" 2>nul
 
-copy "printsvc.json" "%DIST_DIR%\printsvc.json" >nul
-copy "PRINTSVC_README.txt" "%DIST_DIR%\README.txt" >nul
+copy /Y "dist\PrintSVC.exe" "%DIST_DIR%\PrintSVC.exe" >nul || exit /b 1
+copy /Y "printsvc.json" "%DIST_DIR%\printsvc.json" >nul || exit /b 1
+copy /Y "PRINTSVC_README.txt" "%DIST_DIR%\README.txt" >nul || exit /b 1
 
 REM Create startup script
 (
@@ -116,9 +98,9 @@ echo [OK] Distribution files ready
 echo.
 
 REM ---- Verify ----
-echo [Step 5/5] Verifying build...
-if exist "dist\PrintSVC.exe" (
-    for %%F in ("dist\PrintSVC.exe") do echo [OK] Built: %%~nF%%~xF (%%~zF bytes)
+echo [Step 4/4] Verifying build...
+if exist "%DIST_DIR%\PrintSVC.exe" (
+    for %%F in ("%DIST_DIR%\PrintSVC.exe") do echo [OK] Built: %%~nF%%~xF - %%~zF bytes
 ) else (
     echo [ERROR] PrintSVC.exe not found in dist\ directory
     pause
@@ -139,3 +121,4 @@ echo   3. Open browser to http://localhost:631/ for status, or use the tray menu
 echo.
 
 pause
+exit /b 0

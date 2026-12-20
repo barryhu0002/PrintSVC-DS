@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from importlib.util import find_spec
 
 from PIL import Image
 from PyInstaller.utils.hooks import collect_all
@@ -21,7 +22,8 @@ def build_icon(source):
 
 icon_path = build_icon("docs/icon.jpg")
 datas = [('printsvc.json', '.'), ('docs/icon.jpg', 'docs')]
-binaries = [('C:\\Users\\cheng\\AppData\\Local\\Programs\\Python\\Python38-32\\Lib\\site-packages\\pywin32_system32\\pythoncom38.dll', '.'), ('C:\\Users\\cheng\\AppData\\Local\\Programs\\Python\\Python38-32\\Lib\\site-packages\\pywin32_system32\\pywintypes38.dll', '.')]
+pywin32_dir = Path(find_spec("win32print").origin).parent.parent / "pywin32_system32"
+binaries = [(str(pywin32_dir / name), ".") for name in ("pythoncom38.dll", "pywintypes38.dll")]
 hiddenimports = ['printsvc', 'printsvc.ipp', 'printsvc.server', 'printsvc.winprint', 'printsvc.discovery', 'printsvc.config', 'printsvc.logger', 'printsvc.main', 'printsvc.docrender', 'win32print', 'win32ui', 'win32api', 'win32con', 'win32gui', 'PIL', 'PIL.Image', 'PIL.ImageWin', 'zeroconf', 'fitz']
 tmp_ret = collect_all('win32print')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]

@@ -14,6 +14,7 @@ PDF_FORMATS = ("application/pdf", "application/PCLm")
 PDF_FORMAT_NAMES = tuple(fmt.lower() for fmt in PDF_FORMATS)
 IMAGE_FORMATS = ("image/png", "image/jpeg", "image/tiff", "image/bmp")
 RAW_FORMATS = ("application/octet-stream", "application/vnd.cups-raw")
+MAX_COPIES = 99
 
 # --- Operation codes (RFC 2911 §4.4.15) ---
 OP_PRINT_JOB = 0x0002
@@ -533,7 +534,7 @@ def make_printer_attributes(printer_name, printer_state=3, state_reason="none",
             attrs.append(("printer-resolution-supported", TAG_KEYWORD, res))
 
     # Mopria requires copies-supported even if we only support 1
-    attrs.append(("copies-supported", TAG_RANGEOFINTEGER, (1, 99)))
+    attrs.append(("copies-supported", TAG_RANGEOFINTEGER, (1, MAX_COPIES)))
 
     return attrs
 
@@ -544,7 +545,7 @@ def make_job_uri(printer_uri, job_id):
 
 def make_job_attributes(job_id, printer_uri, status="pending", job_name="Untitled",
                         username="unknown", document_format="application/pdf",
-                        copies=1, sides="one-sided", job_state=3):
+                        copies=1, sides="one-sided", job_state=3, printer_up_time=1):
     """Build job attribute list for job-related responses."""
     state_map = {"pending": 3, "pending-held": 4, "processing": 5,
                  "stopped": 6, "canceled": 7, "aborted": 8, "completed": 9}
@@ -563,7 +564,7 @@ def make_job_attributes(job_id, printer_uri, status="pending", job_name="Untitle
         ("job-k-octets", TAG_INTEGER, 0),
         ("job-impressions", TAG_INTEGER, 0),
         ("job-media-sheets", TAG_INTEGER, 0),
-        ("job-printer-up-time", TAG_INTEGER, 0),
+        ("job-printer-up-time", TAG_INTEGER, printer_up_time),
         ("time-at-creation", TAG_INTEGER, 0),
         ("time-at-processing", TAG_INTEGER, 0),
         ("time-at-completed", TAG_INTEGER, 0),

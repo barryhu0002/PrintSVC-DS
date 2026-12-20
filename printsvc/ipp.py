@@ -10,6 +10,11 @@ from urllib.parse import quote
 
 logger = logging.getLogger("PrintSVC.IPP")
 
+PDF_FORMATS = ("application/pdf", "application/PCLm")
+PDF_FORMAT_NAMES = tuple(fmt.lower() for fmt in PDF_FORMATS)
+IMAGE_FORMATS = ("image/png", "image/jpeg", "image/tiff", "image/bmp")
+RAW_FORMATS = ("application/octet-stream", "application/vnd.cups-raw")
+
 # --- Operation codes (RFC 2911 §4.4.15) ---
 OP_PRINT_JOB = 0x0002
 OP_PRINT_URI = 0x0003
@@ -174,15 +179,18 @@ def encode_group(delimiter_tag, attributes):
     Each attribute is a 3-tuple: (name, tag, value)."""
     buf = io.BytesIO()
     buf.write(struct.pack("!B", delimiter_tag))
-    for attr in attributes:
-        name, value_tag, value = attr
-        buf.write(encode_attribute(name, value_tag, value))
+    values_by_name = {}
+    for name, value_tag, value in attributes:
+        values_by_name.setdefault(name, []).append((value_tag, value))
+    for name, values in values_by_name.items():
+        for index, (value_tag, value) in enumerate(values):
+            buf.write(encode_attribute(name if index == 0 else "", value_tag, value))
     return buf.getvalue()
 
 
 def encode_ipp_response(version_major, version_minor, status_code, request_id,
                         operation_attrs, printer_attrs=None, job_attrs=None,
-                        unsupported_attrs=None):
+                        unsupported_attrs=None, job_groups=()):
     """Build a full IPP response binary."""
     buf = io.BytesIO()
     buf.write(struct.pack("!BB", version_major, version_minor))
@@ -196,6 +204,9 @@ def encode_ipp_response(version_major, version_minor, status_code, request_id,
 
     if job_attrs:
         buf.write(encode_group(TAG_JOB, job_attrs))
+
+    for group in job_groups:
+        buf.write(encode_group(TAG_JOB, group))
 
     if unsupported_attrs:
         buf.write(encode_group(TAG_UNSUPPORTED_GROUP, unsupported_attrs))
@@ -356,7 +367,8 @@ def parse_ipp_request(data):
 def make_printer_attributes(printer_name, printer_state=3, state_reason="none",
                             accepting_jobs=True, formats=None, supported=None,
                             host_ip=None, host_port=631, printer_uuid=None,
-                            printer_up_time=None, make_model=None, device_id=None):
+                            printer_up_time=1, make_model=None, device_id=None,
+                            queued_job_count=0):
     """Build the standard printer attribute list for Get-Printer-Attributes response.
     host_ip: actual IP address for printer-uri-supported (if None, uses localhost).
     host_port: IPP port for printer-uri-supported.
@@ -366,15 +378,7 @@ def make_printer_attributes(printer_name, printer_state=3, state_reason="none",
     device_id: printer-device-id string per IEEE 1284.4 (default: generic).
     """
     if formats is None:
-        formats = [
-            "application/pdf",
-            "image/pwg-raster",
-            "application/PCLm",
-            "image/urf",
-            "image/png",
-            "image/jpeg",
-            "image/tiff",
-        ]
+        formats = PDF_FORMATS + IMAGE_FORMATS
     if supported is None:
         supported = {
             "sides": ["one-sided", "two-sided-long-edge", "two-sided-short-edge"],
@@ -406,7 +410,7 @@ def make_printer_attributes(printer_name, printer_state=3, state_reason="none",
         ("printer-state-reasons", TAG_KEYWORD, state_reason),
         ("printer-is-accepting-jobs", TAG_BOOLEAN, accepting_jobs),
         ("printer-uuid", TAG_URI, printer_uuid or "urn:uuid:00000000-0000-0000-0000-000000000000"),
-        ("queued-job-count", TAG_INTEGER, 0),
+        ("queued-job-count", TAG_INTEGER, queued_job_count),
         ("color-supported", TAG_BOOLEAN, False),  # monochrome printer
         ("operations-supported", TAG_ENUM, OP_PRINT_JOB),
         ("operations-supported", TAG_ENUM, OP_VALIDATE_JOB),
@@ -421,7 +425,7 @@ def make_printer_attributes(printer_name, printer_state=3, state_reason="none",
         ("printer-make-and-model", TAG_TEXT_WO_LANG, make_model or "PrintSVC Network Printer"),
         ("printer-location", TAG_TEXT_WO_LANG, ""),
         ("printer-info", TAG_TEXT_WO_LANG, "PrintSVC Network Print Service"),
-        ("printer-up-time", TAG_INTEGER, printer_up_time if printer_up_time is not None else 0),
+        ("printer-up-time", TAG_INTEGER, printer_up_time),
         ("compression-supported", TAG_KEYWORD, "none"),
         ("job-creation-attributes-supported", TAG_KEYWORD, "document-format"),
         ("job-creation-attributes-supported", TAG_KEYWORD, "job-name"),
@@ -501,7 +505,6 @@ def make_printer_attributes(printer_name, printer_state=3, state_reason="none",
     attrs.append(("media-top-margin-supported", TAG_INTEGER, 300))
     attrs.append(("media-bottom-margin-supported", TAG_INTEGER, 300))
     attrs.append(("job-pages-per-set-supported", TAG_BOOLEAN, False))
-    attrs.append(("pwg-raster-document-sheet-back", TAG_KEYWORD, "normal"))
     attrs.append(("document-format-details-supported", TAG_KEYWORD, "document-format"))
     # PCLm/PCLm/ePCL compatibility
     attrs.append(("epcl-version-supported", TAG_KEYWORD, "2.1"))
@@ -535,6 +538,10 @@ def make_printer_attributes(printer_name, printer_state=3, state_reason="none",
     return attrs
 
 
+def make_job_uri(printer_uri, job_id):
+    return f"{printer_uri}/{job_id}"
+
+
 def make_job_attributes(job_id, printer_uri, status="pending", job_name="Untitled",
                         username="unknown", document_format="application/pdf",
                         copies=1, sides="one-sided", job_state=3):
@@ -543,12 +550,13 @@ def make_job_attributes(job_id, printer_uri, status="pending", job_name="Untitle
                  "stopped": 6, "canceled": 7, "aborted": 8, "completed": 9}
 
     return [
-        ("job-uri", TAG_URI, f"{printer_uri}/{job_id}"),
+        ("job-uri", TAG_URI, make_job_uri(printer_uri, job_id)),
         ("job-id", TAG_INTEGER, job_id),
+        ("job-printer-uri", TAG_URI, printer_uri),
         ("job-name", TAG_NAME_WO_LANG, job_name),
         ("job-originating-user-name", TAG_NAME_WO_LANG, username),
         ("job-state", TAG_ENUM, state_map.get(status, 3)),
-        ("job-state-reasons", TAG_KEYWORD, "none"),
+        ("job-state-reasons", TAG_KEYWORD, "queued-in-device" if status == "completed" else "none"),
         ("copies", TAG_INTEGER, copies),
         ("sides", TAG_KEYWORD, sides),
         ("document-format-supplied", TAG_MIME_MEDIA_TYPE, document_format),

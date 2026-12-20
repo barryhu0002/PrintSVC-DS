@@ -368,20 +368,35 @@ def get_printer_info(printer_name):
         try:
             info = win32print.GetPrinter(h, 2)
             status = info.get("Status", 0)
+            stopped_reasons = (
+                (win32print.PRINTER_STATUS_OFFLINE | win32print.PRINTER_STATUS_NOT_AVAILABLE, "offline-error"),
+                (win32print.PRINTER_STATUS_PAPER_JAM, "media-jam-error"),
+                (win32print.PRINTER_STATUS_PAPER_OUT, "media-empty-error"),
+                (win32print.PRINTER_STATUS_DOOR_OPEN, "door-open-error"),
+                (win32print.PRINTER_STATUS_NO_TONER, "toner-empty-error"),
+                (win32print.PRINTER_STATUS_PAUSED, "paused-error"),
+                (win32print.PRINTER_STATUS_ERROR | win32print.PRINTER_STATUS_PAPER_PROBLEM
+                 | win32print.PRINTER_STATUS_USER_INTERVENTION, "other-error"),
+            )
             state = PRINTER_STATE_IDLE
-            if status:
-                if status & 0x00000002:  # PRINTER_STATUS_PRINTING
-                    state = PRINTER_STATE_PRINTING
-                elif status & 0x00000010 or status & 0x00000040:  # PRINTER_STATUS_STOPPED or OFFLINE
+            state_reason = "none"
+            for flags, reason in stopped_reasons:
+                if status & flags:
                     state = PRINTER_STATE_STOPPED
-                else:
+                    state_reason = reason
+                    break
+            else:
+                if status & (win32print.PRINTER_STATUS_PRINTING | win32print.PRINTER_STATUS_PROCESSING):
                     state = PRINTER_STATE_PRINTING
+                elif status & win32print.PRINTER_STATUS_TONER_LOW:
+                    state_reason = "toner-low-warning"
             return {
                 "name": info.get("PrinterName", printer_name),
                 "driver": info.get("DriverName", ""),
                 "port": info.get("PortName", ""),
                 "status": status,
                 "state": state,
+                "state_reason": state_reason,
                 "is_shared": bool(info.get("Attributes", 0) & 8),
                 "comment": info.get("Comment", ""),
                 "location": info.get("Location", ""),

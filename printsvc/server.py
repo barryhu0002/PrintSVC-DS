@@ -11,12 +11,12 @@ import socket
 import threading
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlsplit
 
 from . import ipp as ipp_proto
 from . import winprint
 from . import docrender
 from .netutils import get_local_ip
-from urllib.parse import quote, unquote
 
 logger = logging.getLogger("PrintSVC.Server")
 
@@ -59,7 +59,8 @@ class JobStore:
 
     def get_job(self, job_id):
         with self._lock:
-            return self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
+            return job.copy() if job else None
 
     def get_active_jobs(self):
         with self._lock:
@@ -68,8 +69,8 @@ class JobStore:
 
     def get_all_jobs(self, limit=50):
         with self._lock:
-            jobs = sorted(self._jobs.values(), key=lambda j: j["created_at"], reverse=True)
-            return jobs[:limit]
+            jobs = sorted(self._jobs.values(), key=lambda j: (j["created_at"], j["id"]), reverse=True)
+            return [job.copy() for job in jobs[:limit]]
 
     def __len__(self):
         with self._lock:
@@ -85,6 +86,7 @@ advertised_printer_name = "PrintSVC"
 printer_config = {}
 server_port = 631
 IPP_HEX_PREVIEW_BYTES = 256
+_started_at = time.monotonic()
 
 
 def _format_hex_preview(data, max_bytes=IPP_HEX_PREVIEW_BYTES):
@@ -294,10 +296,24 @@ class IPPHandler(BaseHTTPRequestHandler):
                 else:
                     requested_attrs.append(attr.value)
 
+        info = winprint.get_printer_info(printer_name) if printer_name else {}
+        printer_state = info.get("state", winprint.PRINTER_STATE_STOPPED)
+        state_reason = info.get("state_reason", "other-error")
+        active_jobs = len(job_store.get_active_jobs())
+        if active_jobs and printer_state == winprint.PRINTER_STATE_IDLE:
+            printer_state = winprint.PRINTER_STATE_PRINTING
+        accepting_jobs = "state" in info
+        logger.info(
+            "IPP printer status id=%d: state=%d reason=%s accepting=%s active_jobs=%d windows_status=%s",
+            req.request_id, printer_state, state_reason, accepting_jobs, active_jobs, info.get("status"),
+        )
         printer_attrs = ipp_proto.make_printer_attributes(
             printer_name=pname,
-            printer_state=3,
-            accepting_jobs=True,
+            printer_state=printer_state,
+            state_reason=state_reason,
+            accepting_jobs=accepting_jobs,
+            queued_job_count=active_jobs,
+            printer_up_time=1 + int(time.monotonic() - _started_at),
             host_ip=local_ip,
             host_port=server_port,
             printer_uuid=printer_uuid,
@@ -332,6 +348,11 @@ class IPPHandler(BaseHTTPRequestHandler):
     def _ipp_print_job(self, req):
         """Handle Print-Job request."""
         global printer_name
+        doc_format = req.document_format
+        if not _supports_document_format(doc_format):
+            logger.warning("Print-Job: unsupported format %s", doc_format)
+            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_DOCUMENT_FORMAT_NOT_SUPPORTED)
+
         pname = printer_name
         if not pname:
             pname = winprint.find_printer()
@@ -339,7 +360,6 @@ class IPPHandler(BaseHTTPRequestHandler):
                 logger.error("No printer available for Print-Job")
                 return self._ipp_error(req, ipp_proto.SERVER_ERROR_DEVICE_ERROR)
 
-        doc_format = req.document_format
         job_name = req.job_name or "PrintSVC Job"
         username = req.username or "unknown"
 
@@ -418,20 +438,7 @@ class IPPHandler(BaseHTTPRequestHandler):
     def _ipp_validate_job(self, req):
         """Handle Validate-Job request."""
         doc_format = req.document_format
-        supported_formats = [
-            "application/pdf",
-            "image/pwg-raster", "application/PCLm", "image/urf",
-            "image/png", "image/jpeg", "image/tiff", "image/bmp",
-            "application/octet-stream",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            "application/msword",
-            "application/vnd.ms-excel",
-            "application/vnd.ms-powerpoint",
-        ]
-
-        if doc_format not in supported_formats and not doc_format.startswith("image/"):
+        if not _supports_document_format(doc_format):
             logger.warning("Validate-Job: unsupported format %s", doc_format)
             return self._ipp_error(req, ipp_proto.CLIENT_ERROR_DOCUMENT_FORMAT_NOT_SUPPORTED)
 
@@ -452,16 +459,34 @@ class IPPHandler(BaseHTTPRequestHandler):
             ("attributes-natural-language", ipp_proto.TAG_NATURAL_LANGUAGE, "en"),
         ]
 
-        local_ip = get_local_ip()
-        encoded_name = quote((printer_name or "Printer"), safe="")
-        printer_uri = f"ipp://{local_ip}:{server_port}/ipp/{encoded_name}"
+        which_jobs = req.get_op_attr("which-jobs", "not-completed")
+        if which_jobs not in ("not-completed", "completed"):
+            return ipp_proto.encode_ipp_response(
+                req.version_major, req.version_minor,
+                ipp_proto.CLIENT_ERROR_ATTRIBUTES_OR_VALUES_NOT_SUPPORTED,
+                req.request_id, op_attrs,
+                unsupported_attrs=[("which-jobs", ipp_proto.TAG_KEYWORD, which_jobs)],
+            )
 
-        job_attrs = []
-        for j in job_store.get_all_jobs(limit=20):
-            pname = printer_name or "Printer"
-            job_attrs.extend(ipp_proto.make_job_attributes(
+        limit = req.get_op_attr("limit", 0)
+        if not isinstance(limit, int) or limit < 0:
+            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_BAD_REQUEST)
+        my_jobs = req.get_op_attr("my-jobs", False)
+        terminal_states = {"completed", "aborted", "canceled"}
+        jobs = job_store.get_all_jobs(limit=None)
+        if which_jobs == "not-completed":
+            jobs.reverse()
+
+        job_groups = []
+        returned_jobs = []
+        for j in jobs:
+            if (j["state"] in terminal_states) != (which_jobs == "completed"):
+                continue
+            if my_jobs and j["username"] != req.username:
+                continue
+            job_groups.append(ipp_proto.make_job_attributes(
                 job_id=j["id"],
-                printer_uri=printer_uri,
+                printer_uri=j["printer_uri"],
                 status=j["state"],
                 job_name=j["job_name"],
                 username=j["username"],
@@ -469,27 +494,35 @@ class IPPHandler(BaseHTTPRequestHandler):
                 copies=j["copies"],
                 sides=j["sides"],
             ))
+            returned_jobs.append((j["id"], j["state"]))
+            if limit and len(job_groups) >= limit:
+                break
 
+        logger.info("IPP Get-Jobs id=%d: which=%s my_jobs=%s limit=%d returned=%d sample=%s",
+                    req.request_id, which_jobs, my_jobs, limit, len(job_groups), returned_jobs[:10])
         response = ipp_proto.encode_ipp_response(
             req.version_major, req.version_minor, ipp_proto.OK, req.request_id,
             op_attrs,
-            job_attrs=job_attrs,
+            job_groups=job_groups,
         )
         return response
 
     def _ipp_get_job_attrs(self, req):
         """Handle Get-Job-Attributes request."""
         job_id_val = req.get_op_attr("job-id")
-        if job_id_val is None:
+        job_uri = req.get_op_attr("job-uri")
+        try:
+            if job_uri is not None:
+                job_id_val = int(urlsplit(job_uri).path.rsplit("/", 1)[-1])
+            job_id = int(job_id_val)
+        except (TypeError, ValueError):
             return self._ipp_error(req, ipp_proto.CLIENT_ERROR_BAD_REQUEST)
 
-        job = job_store.get_job(int(job_id_val))
+        job = job_store.get_job(job_id)
         if not job:
             return self._ipp_error(req, ipp_proto.CLIENT_ERROR_NOT_FOUND)
-
-        pname = printer_name or "Printer"
-        local_ip = get_local_ip()
-        printer_uri = f"ipp://{local_ip}:{server_port}/ipp/print"
+        if job_uri is not None and job_uri != ipp_proto.make_job_uri(job["printer_uri"], job_id):
+            return self._ipp_error(req, ipp_proto.CLIENT_ERROR_NOT_FOUND)
 
         op_attrs = [
             ("attributes-charset", ipp_proto.TAG_CHARSET, "utf-8"),
@@ -497,7 +530,7 @@ class IPPHandler(BaseHTTPRequestHandler):
         ]
         job_attrs = ipp_proto.make_job_attributes(
             job_id=job["id"],
-            printer_uri=printer_uri,
+            printer_uri=job["printer_uri"],
             status=job["state"],
             job_name=job["job_name"],
             username=job["username"],
@@ -734,29 +767,29 @@ class IPPHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def _supports_document_format(doc_format):
+    return (doc_format.lower() in ipp_proto.PDF_FORMAT_NAMES + ipp_proto.IMAGE_FORMATS + ipp_proto.RAW_FORMATS
+            or docrender.is_office_format(doc_format.lower()))
+
+
 def _print_document(pname, doc_data, doc_format, copies=1, sides="one-sided", orientation=3, margins=None):
     """Dispatch a print job to the appropriate printer backend."""
     logger.info("Printing %d bytes to %s (format=%s, copies=%d, sides=%s, orientation=%d)",
                 len(doc_data), pname, doc_format, copies, sides, orientation)
 
-    if doc_format == "application/pdf":
+    doc_format = doc_format.lower()
+    if doc_format in ipp_proto.PDF_FORMAT_NAMES:
         winprint.print_pdf(pname, doc_data, copies=copies, sides=sides, orientation=orientation, margins=margins)
-    elif doc_format in ("image/png", "image/jpeg", "image/tiff", "image/bmp"):
+    elif doc_format in ipp_proto.IMAGE_FORMATS:
         winprint.print_image(pname, doc_data, copies=copies, sides=sides, orientation=orientation, margins=margins)
-    elif doc_format == "application/octet-stream" or doc_format == "application/vnd.cups-raw":
+    elif doc_format in ipp_proto.RAW_FORMATS:
         winprint.print_raw(pname, doc_data)
     elif docrender.is_office_format(doc_format):
         logger.info("Converting Office document (%s) to PDF for printing", doc_format)
         pdf_data = docrender.office_to_pdf(doc_data, doc_format)
         winprint.print_pdf(pname, pdf_data, copies=copies, sides=sides, orientation=orientation, margins=margins)
     else:
-        # Try as image if it looks like one
-        try:
-            winprint.print_image(pname, doc_data, copies=copies, sides=sides, margins=margins)
-        except Exception:
-            # Fallback: try raw
-            logger.warning("Format %s not recognized, trying raw print", doc_format)
-            winprint.print_raw(pname, doc_data)
+        raise ValueError(f"Unsupported document format: {doc_format}")
 
 
 class IPPServer:

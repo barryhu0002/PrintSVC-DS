@@ -49,7 +49,7 @@ class MDNSService:
             qualified_host = f"{valid_host}.local."
 
             # DNS TXT 值上限 255 字节，控制在单条以内（Office 格式通过 IPP 查询获取）
-            pdl_compact = "application/pdf,image/pwg-raster,application/PCLm,image/urf"
+            pdl_compact = "application/pdf,application/PCLm,image/jpeg,image/png"
 
             props = {
                 "rp": "ipp/print",
